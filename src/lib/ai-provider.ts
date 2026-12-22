@@ -6,7 +6,7 @@
 
 import type { MarketStockDetail } from "@/types/market";
 import type { VerifiedNewsEvent } from "./news-provider";
-import { complianceEngine } from "./sentinel-core";
+import { complianceEngine, rewriteAdvice } from "./sentinel-core";
 
 export interface ChatHistoryMessage {
   role: "user" | "assistant";
@@ -364,7 +364,8 @@ export async function callUpstreamLlm(
 }
 
 /**
- * OpenAI-Compatible 上游流式输出：逐 delta 回调 onDelta，并在流结束后返回经合规过滤的完整文本。
+ * OpenAI-Compatible 上游流式输出：按句回调 onDelta，流结束后返回经合规过滤的完整文本。
+ * 「建议买入」这类措辞会被拆进多个 delta，必须攒够一句、过滤后再下发，否则用户会先看到未过滤的原文。
  */
 export async function streamUpstreamCompatLlm(
   provider: ResolvedAiProvider,
@@ -404,6 +405,11 @@ export async function streamUpstreamCompatLlm(
     const decoder = new TextDecoder();
     let buffer = "";
     let fullText = "";
+    let sentence = "";
+    const flush = () => {
+      if (sentence) onDelta(rewriteAdvice(sentence, { preserve }));
+      sentence = "";
+    };
 
     while (true) {
       const { value, done } = await reader.read();
@@ -416,21 +422,25 @@ export async function streamUpstreamCompatLlm(
         if (!line.startsWith("data:")) continue;
         const data = line.slice(5).trim();
         if (!data || data === "[DONE]") continue;
+        let delta: string | undefined;
         try {
-          const parsed = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string } }> };
-          const delta = parsed.choices?.[0]?.delta?.content;
-          if (typeof delta === "string" && delta.length > 0) {
-            fullText += delta;
-            onDelta(delta);
-          }
+          delta = (JSON.parse(data) as { choices?: Array<{ delta?: { content?: string } }> }).choices?.[0]?.delta?.content;
         } catch {
-          // 忽略残缺 SSE 帧
+          continue; // 忽略残缺 SSE 帧
+        }
+        if (typeof delta !== "string" || !delta) continue;
+        fullText += delta;
+        for (const ch of delta) {
+          sentence += ch;
+          if (/[。！？；\n]/.test(ch)) flush();
         }
       }
     }
+    flush();
 
     return fullText.trim() ? complianceEngine(fullText, { preserve }) : null;
   } catch {
+    controller.abort(); // 客户端断开时 onDelta 会抛错，立即停掉上游，避免继续计费
     return null;
   } finally {
     clearTimeout(timer);

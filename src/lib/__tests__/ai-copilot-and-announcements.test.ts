@@ -1,10 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { classifyAnnouncementSentiment, parseAnnouncementItems } from "@/lib/news-provider";
 import {
   buildLocalResearchAnswer,
   resolveAiProvider,
   sanitizeHistory,
   sanitizePortfolioContext,
+  streamUpstreamCompatLlm,
+  type ResearchPromptPayload,
 } from "@/lib/ai-provider";
 import { buildLiveAgentStates } from "@/lib/agent-orchestrator";
 import { runSentinelCore } from "@/lib/sentinel-core";
@@ -278,5 +280,33 @@ describe("Command Center 真实 Agent 遥测状态", () => {
     expect(serialized).not.toContain("682,340");
     expect(serialized).toContain("4 条公开公告");
     expect(serialized).toContain("Eastmoney live");
+  });
+});
+
+describe("流式回答的合规过滤", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const provider = resolveAiProvider({ AI_API_KEY: "test" });
+  const payload = { question: "q", history: [], context: { announcements: [] } } as unknown as ResearchPromptPayload;
+  const sse = (chunks: string[]) =>
+    new Response(chunks.map((c) => `data: ${JSON.stringify({ choices: [{ delta: { content: c } }] })}\n\n`).join("") + "data: [DONE]\n\n");
+
+  it("荐股措辞拆在多个 delta 里也不会先以原文下发", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => sse(["现在建", "议买", "入。明天必", "涨", "，注意风险"])));
+    const sent: string[] = [];
+    const answer = await streamUpstreamCompatLlm(provider, payload, (c) => sent.push(c));
+    expect(sent.join("")).toBe("现在可以纳入观察。明天存在上涨可能但需验证，注意风险");
+    expect(answer?.startsWith(sent.join(""))).toBe(true);
+  });
+
+  it("客户端断开（onDelta 抛错）时停掉上游请求", async () => {
+    let signal: AbortSignal | null | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      signal = init?.signal;
+      return sse(["第一句。", "第二句。"]);
+    }));
+    const onDelta = vi.fn(() => { throw new Error("closed"); });
+    expect(await streamUpstreamCompatLlm(provider, payload, onDelta)).toBeNull();
+    expect(onDelta).toHaveBeenCalledTimes(1);
+    expect(signal?.aborted).toBe(true);
   });
 });

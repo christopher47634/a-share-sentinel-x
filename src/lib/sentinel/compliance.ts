@@ -10,6 +10,13 @@
  * - `preserve` 里的原文（用户交易计划、成交记录等）整体跳过。
  */
 export function complianceEngine(text: string, options: { preserve?: string[] } = {}): string {
+  const output = rewriteAdvice(text, options);
+  const riskDisclaimer = "本内容仅用于模拟实盘、市场观察和学习演示，不构成投资建议。";
+  return output.includes(riskDisclaimer) ? output : `${output}\n\n${riskDisclaimer}`;
+}
+
+/** 只做措辞改写、不追加免责声明；用于标题、结构化字段和流式分句。 */
+export function rewriteAdvice(text: string, options: { preserve?: string[] } = {}): string {
   const replacements: Array<[RegExp, string]> = [
     [/(?:不|别|勿)建议(?:买入|卖出|清仓|满仓)/g, "不作交易判断"],
     [/建议买入/g, "可以纳入观察"],
@@ -40,12 +47,6 @@ export function complianceEngine(text: string, options: { preserve?: string[] } 
   preserved.forEach((segment, index) => {
     output = output.split(`\u0000${index}\u0000`).join(segment);
   });
-
-  const riskDisclaimer = "本内容仅用于模拟实盘、市场观察和学习演示，不构成投资建议。";
-
-  if (!output.includes(riskDisclaimer)) {
-    output += `\n\n${riskDisclaimer}`;
-  }
 
   return output;
 }
