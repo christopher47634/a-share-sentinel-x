@@ -196,6 +196,10 @@ describe("AI 研究副驾：多模型路由与持仓/公告上下文融合", () 
     expect(answer).toContain("不建议卖出底仓，跌破1390只记录复盘");
     expect(answer).toContain("关于召开业绩说明会的公告");
     expect(answer).toContain("不构成投资建议");
+
+    // 公告接口超时时也是空列表，不能断言「没有公告」
+    const noNews = buildLocalResearchAnswer({ question: "q", detail, announcements: [] });
+    expect(noNews).toContain("可能是公告接口暂时不可用");
   });
 });
 
