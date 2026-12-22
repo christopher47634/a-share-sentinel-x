@@ -57,4 +57,35 @@ describe("notifier Webhook 推送与 SSRF 防护", () => {
     expect(live.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it("名单外域名一律拒绝：解析到内网的域名、末尾带点的 localhost；自建域名可用环境变量放行", () => {
+    for (const url of ["https://x.10-0-0-1.nip.io/x", "https://localhost./x", "https://evil.example.com/x", "https://open.feishu.cn.evil.com/x"]) {
+      expect(validateWebhookUrl(url).ok, url).toBe(false);
+    }
+    vi.stubEnv("WEBHOOK_ALLOWED_HOSTS", "bark.example.com");
+    expect(validateWebhookUrl("https://bark.example.com/key").ok).toBe(true);
+    vi.unstubAllEnvs();
+  });
+
+  it("不跟随跳转；3xx 和 HTTP 200 里的业务错误码都算失败", async () => {
+    const send = (channel: "feishu" | "dingtalk" | "bark", res: Response) => {
+      const fetchImpl = vi.fn(async (_url: string, _init?: RequestInit) => res);
+      const host = { feishu: "open.feishu.cn", dingtalk: "oapi.dingtalk.com", bark: "api.day.app" }[channel];
+      return dispatchWebhookNotification({ channel, webhookUrl: `https://${host}/x`, alerts: sampleAlerts, fetchImpl }).then((r) => ({ r, fetchImpl }));
+    };
+    const moved = await send("feishu", new Response(null, { status: 307, headers: { Location: "http://169.254.169.254/" } }));
+    expect(moved.fetchImpl.mock.calls[0][1]?.redirect).toBe("manual");
+    expect(moved.r.ok).toBe(false);
+    const feishu = await send("feishu", Response.json({ code: 19001, msg: "param invalid" }));
+    expect(feishu.r).toMatchObject({ ok: false, status: 200 });
+    expect(feishu.r.error).toContain("19001");
+    expect((await send("dingtalk", Response.json({ errcode: 310000, errmsg: "sign not match" }))).r.ok).toBe(false);
+    expect((await send("dingtalk", Response.json({ errcode: 0, errmsg: "ok" }))).r.ok).toBe(true);
+    expect((await send("bark", Response.json({ code: 200, message: "success" }))).r.ok).toBe(true);
+  });
+
+  it("generic 渠道的标题和逐条 alerts 也经过合规改写", () => {
+    const text = JSON.stringify(buildWebhookPayload("generic", "建议买入提醒", sampleAlerts));
+    expect(text).not.toMatch(/建议买入|建议卖出/);
+  });
 });

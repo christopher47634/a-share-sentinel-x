@@ -1,6 +1,6 @@
 // Webhook 告警推送引擎（飞书 / 钉钉 / Bark / Generic JSON），带 SSRF 校验与合规过滤
 
-import { complianceEngine } from "./sentinel/compliance";
+import { complianceEngine, rewriteAdvice } from "./sentinel/compliance";
 import type { Alert } from "./sentinel/types";
 
 export type NotifyChannel = "feishu" | "dingtalk" | "bark" | "generic";
@@ -33,7 +33,16 @@ export interface NotifyResult {
 const PRIVATE_IPV4_RE =
   /^(?:127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/;
 
-/** 仅允许公网 HTTPS Webhook 地址，阻断 localhost / 内网段 / 元数据地址 SSRF。 */
+/** 各渠道官方域名。接口没有登录态，若允许任意域名，解析到内网的域名（如 x.10-0-0-1.nip.io）就能绕过按 IP 的拦截。 */
+const OFFICIAL_HOSTS = ["open.feishu.cn", "open.larksuite.com", "oapi.dingtalk.com", "api.day.app"];
+
+/** 自建 Bark、通用 Webhook 的域名由部署者写进服务端环境变量 WEBHOOK_ALLOWED_HOSTS（逗号分隔）。 */
+function allowedHosts(): Set<string> {
+  const extra = (process.env.WEBHOOK_ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
+  return new Set([...OFFICIAL_HOSTS, ...extra]);
+}
+
+/** 仅允许白名单域名的 HTTPS Webhook 地址，并阻断 localhost / 内网段 / 元数据地址 SSRF。 */
 export function validateWebhookUrl(rawUrl: string): { ok: true; url: URL } | { ok: false; reason: string } {
   let parsed: URL;
   try {
@@ -55,6 +64,9 @@ export function validateWebhookUrl(rawUrl: string): { ok: true; url: URL } | { o
     PRIVATE_IPV4_RE.test(host)
   ) {
     return { ok: false, reason: "禁止向本地或内网地址发送 Webhook" };
+  }
+  if (!allowedHosts().has(host)) {
+    return { ok: false, reason: "Webhook URL 的域名不在允许名单（可用 WEBHOOK_ALLOWED_HOSTS 配置）" };
   }
   return { ok: true, url: parsed };
 }
@@ -80,6 +92,7 @@ export function buildWebhookPayload(
   alerts: NotifyRequest["alerts"],
 ): Record<string, unknown> {
   const safeText = formatAlertDigestText(title, alerts);
+  title = rewriteAdvice(title);
   switch (channel) {
     case "feishu":
       return {
@@ -102,10 +115,26 @@ export function buildWebhookPayload(
         title,
         text: safeText,
         alertCount: alerts.length,
-        alerts,
+        alerts: alerts.map((alert) => ({
+          ...alert,
+          title: rewriteAdvice(alert.title),
+          ...(alert.summary && { summary: rewriteAdvice(alert.summary) }),
+          ...(alert.aiExplanation && { aiExplanation: rewriteAdvice(alert.aiExplanation) }),
+          ...(alert.riskNote && { riskNote: rewriteAdvice(alert.riskNote) }),
+        })),
         generatedAt: new Date().toISOString(),
       };
   }
+}
+
+/** 飞书 / 钉钉 / Bark 失败时也返回 HTTP 200，要看响应体里的业务码。成功或读不出业务码返回 null。 */
+function businessError(channel: NotifyChannel, body: unknown): string | null {
+  if (channel === "generic" || !body || typeof body !== "object") return null;
+  const b = body as Record<string, unknown>;
+  const code = channel === "dingtalk" ? b.errcode : b.code;
+  if (typeof code !== "number" || code === (channel === "bark" ? 200 : 0)) return null;
+  const msg = b.errmsg ?? b.msg ?? b.message;
+  return `推送被拒绝（业务码 ${code}${typeof msg === "string" ? `：${msg.slice(0, 120)}` : ""}）`;
 }
 
 export async function dispatchWebhookNotification(req: NotifyRequest): Promise<NotifyResult> {
@@ -138,14 +167,16 @@ export async function dispatchWebhookNotification(req: NotifyRequest): Promise<N
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
       signal: controller.signal,
+      redirect: "manual", // 不跟随跳转，否则白名单域名可以把请求带到内网
     });
+    const rejected = res.ok ? businessError(req.channel, await res.json().catch(() => null)) : `Webhook 返回 HTTP ${res.status}`;
     return {
-      ok: res.ok,
+      ok: !rejected,
       dryRun: false,
       channel: req.channel,
       status: res.status,
       payload,
-      error: res.ok ? undefined : `Webhook 返回 HTTP ${res.status}`,
+      error: rejected ?? undefined,
     };
   } catch (err) {
     return {
