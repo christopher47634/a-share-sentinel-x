@@ -821,6 +821,8 @@ export async function fetchTencentCandles(
       ? rows.filter((row) => typeof row[0] === "string" && (row[0] as string).startsWith(latestMinutePrefix))
       : rows;
 
+  // 腾讯 K 线对科创板（688/689）按「股」给成交量，其余板块按「手」；统一成手，否则 20 日均量会大 100 倍
+  const volumeUnit = /^sh68[89]/.test(symbol) ? 100 : 1;
   const candles: MarketCandle[] = [];
   for (const row of scoped) {
     if (!Array.isArray(row) || row.length < 6) continue;
@@ -829,7 +831,7 @@ export async function fetchTencentCandles(
     const close = Number(row[2]);
     const high = Number(row[3]);
     const low = Number(row[4]);
-    const volume = Number(row[5]);
+    const volume = Number(row[5]) / volumeUnit;
     if (
       timestamp === null ||
       !Number.isFinite(open) ||

@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { computeDailyBaseline, normalizeCode, secidFor, tencentSymbolFor } from "@/lib/market-provider";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { computeDailyBaseline, fetchTencentCandles, normalizeCode, secidFor, tencentSymbolFor } from "@/lib/market-provider";
 import { rsi } from "@/lib/market-indicators";
 
 describe("code normalization", () => {
@@ -69,5 +69,18 @@ describe("computeDailyBaseline", () => {
       low20: 10,
       avg20Volume: 1000,
     });
+  });
+});
+
+describe("fetchTencentCandles 成交量单位", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    ["688017", "sh688017", "8880588.00", 88805.88], // 科创板上游按股返回
+    ["600519", "sh600519", "29174.00", 29174], // 主板上游按手返回
+  ])("%s 统一为手", async (code, symbol, raw, lots) => {
+    const row = ["2026-12-21", "10", "11", "12", "9", raw];
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ code: 0, data: { [symbol]: { qfqday: [row] } } })));
+    expect((await fetchTencentCandles(code, "day"))[0].volume).toBeCloseTo(lots);
   });
 });
